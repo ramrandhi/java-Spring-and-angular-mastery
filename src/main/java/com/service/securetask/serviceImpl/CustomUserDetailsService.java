@@ -6,6 +6,7 @@ import org.springframework.security.core.userdetails.UsernameNotFoundException;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.stereotype.Service;
 
+import com.service.securetask.entity.CustomUserDetails;
 import com.service.securetask.entity.User;
 import com.service.securetask.repository.UserRepository;
 
@@ -19,13 +20,10 @@ public class CustomUserDetailsService implements UserDetailsService {
 	}
 
 	@Override
-	public UserDetails loadUserByUsername(String username) throws UsernameNotFoundException {
+    public UserDetails loadUserByUsername(String username) {
+        User user = userRepository.findByUserName(username)
+                .orElseThrow(() -> new UsernameNotFoundException("User not found"));
 
-		User user = userRepository.findByUserName(username)
-				.orElseThrow(() -> new UsernameNotFoundException("User not found: " + username));
-
-		return new org.springframework.security.core.userdetails.User(user.getUserName(), user.getPassword(),
-				user.isEnabled(), true, true, true,
-				user.getRoles().stream().map(role -> new SimpleGrantedAuthority("ROLE_" + role.getName())).toList());
-	}
+        return new CustomUserDetails(user);
+    }
 }

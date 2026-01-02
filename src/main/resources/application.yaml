@@ -24,6 +24,6 @@ spring:
       write-dates-as-timestamps: false
 
 jwt:
-  secret: my-super-secret-key-change-this
+  secret: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
   access-token-expiration: 900000       # 15 minutes
   refresh-token-expiration: 604800000    # 7 days

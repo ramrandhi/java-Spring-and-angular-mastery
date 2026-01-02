@@ -1,6 +1,8 @@
 package com.service.securetask.serviceImpl;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -54,4 +56,44 @@ public class RefreshTokenService {
 	public void deleteByUser(User user) {
 		refreshTokenRepository.deleteByUser(user);
 	}
+	
+	public RefreshToken createRefreshToken(User user) {
+        RefreshToken token = new RefreshToken();
+        token.setUser(user);
+        token.setToken(UUID.randomUUID().toString());
+        token.setExpiryDate(Instant.now().plus(7, ChronoUnit.DAYS));
+        token.setRevoked(false);
+        token.setCreatedAt(Instant.now());
+        return refreshTokenRepository.save(token);
+    }
+
+    public RefreshToken rotateRefreshToken(String oldToken) {
+
+        RefreshToken storedToken = refreshTokenRepository
+                .findByToken(oldToken)
+                .orElseThrow(() ->
+                        new RuntimeException("Invalid refresh token"));
+
+        if (storedToken.isRevoked()) {
+            revokeAllTokensForUser(storedToken.getUser());
+            throw new RuntimeException("Refresh token reuse detected");
+        }
+
+        if (storedToken.getExpiryDate().isBefore(Instant.now())) {
+            throw new RuntimeException("Refresh token expired");
+        }
+
+        storedToken.setRevoked(true);
+        refreshTokenRepository.save(storedToken);
+
+        return createRefreshToken(storedToken.getUser());
+    }
+
+    public void revokeAllTokensForUser(User user) {
+        List<RefreshToken> tokens =
+                refreshTokenRepository.findAllByUserAndRevokedFalse(user);
+
+        tokens.forEach(token -> token.setRevoked(true));
+        refreshTokenRepository.saveAll(tokens);
+    }
 }

@@ -1,16 +1,14 @@
 package com.service.securetask.controller;
 
+import java.util.Map;
 import java.util.Set;
 
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
-import org.springframework.security.core.authority.SimpleGrantedAuthority;
-import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.web.bind.annotation.CookieValue;
+import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -19,17 +17,19 @@ import org.springframework.web.bind.annotation.RestController;
 import com.service.securetask.config.SecurityConfig;
 import com.service.securetask.dto.LoginRequest;
 import com.service.securetask.dto.LoginResponse;
-import com.service.securetask.dto.RefreshResponse;
 import com.service.securetask.dto.RegisterRequest;
+import com.service.securetask.entity.CustomUserDetails;
 import com.service.securetask.entity.RefreshToken;
 import com.service.securetask.entity.Role;
 import com.service.securetask.entity.User;
 import com.service.securetask.repository.RoleRepository;
 import com.service.securetask.repository.UserRepository;
+import com.service.securetask.serviceImpl.AccountClient;
 import com.service.securetask.serviceImpl.JwtService;
 import com.service.securetask.serviceImpl.RefreshTokenService;
 
 import jakarta.servlet.http.Cookie;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
 @RestController
@@ -41,15 +41,18 @@ public class AuthController {
 	private UserRepository userRepository;
 	private RoleRepository roleRepository;
 	private SecurityConfig securityConfig;
+	private AccountClient accountClient;
 
 	public AuthController(AuthenticationManager authenticationManager, JwtService jwtService,
-			RefreshTokenService refreshTokenService, UserRepository userRepository, RoleRepository roleRepository, SecurityConfig securityConfig) {
+			RefreshTokenService refreshTokenService, UserRepository userRepository, RoleRepository roleRepository,
+			SecurityConfig securityConfig, AccountClient accountClient) {
 		this.authenticationManager = authenticationManager;
 		this.jwtService = jwtService;
 		this.refreshTokenService = refreshTokenService;
 		this.userRepository = userRepository;
 		this.roleRepository = roleRepository;
 		this.securityConfig = securityConfig;
+		this.accountClient = accountClient;
 	}
 
 	@PostMapping("/login")
@@ -58,11 +61,13 @@ public class AuthController {
 		Authentication authentication = authenticationManager
 				.authenticate(new UsernamePasswordAuthenticationToken(request.getUserName(), request.getPassword()));
 
-		UserDetails userDetails = (UserDetails) authentication.getPrincipal();
+		CustomUserDetails userDetails = (CustomUserDetails) authentication.getPrincipal();
 
-		String accessToken = jwtService.generateToken(userDetails);
+		User user = userDetails.getUser();
 
-		RefreshToken refreshToken = refreshTokenService.createRefreshToken(userDetails.getUsername());
+		String accessToken = jwtService.generateAccessToken(user);
+
+		RefreshToken refreshToken = refreshTokenService.createRefreshToken(user);
 
 		Cookie cookie = new Cookie("refreshToken", refreshToken.getToken());
 		cookie.setHttpOnly(true);
@@ -73,27 +78,6 @@ public class AuthController {
 		response.addCookie(cookie);
 
 		return ResponseEntity.ok(new LoginResponse(accessToken));
-	}
-
-	@PostMapping("/refresh")
-	public ResponseEntity<RefreshResponse> refresh(@CookieValue(name = "refreshToken", required = false) String token) {
-
-		if (token == null) {
-			return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
-		}
-
-		RefreshToken refreshToken = refreshTokenService.findByToken(token).map(refreshTokenService::verifyExpiration)
-				.orElseThrow(() -> new RuntimeException("Invalid refresh token"));
-
-		User user = refreshToken.getUser();
-
-		UserDetails userDetails = new org.springframework.security.core.userdetails.User(user.getUserName(),
-				user.getPassword(),
-				user.getRoles().stream().map(role -> new SimpleGrantedAuthority("ROLE_" + role.getName())).toList());
-
-		String newAccessToken = jwtService.generateToken(userDetails);
-
-		return ResponseEntity.ok(new RefreshResponse(newAccessToken));
 	}
 
 	@PostMapping("/logout")
@@ -114,27 +98,53 @@ public class AuthController {
 
 		return ResponseEntity.ok().build();
 	}
-	
-	@PostMapping("/register")
-	public ResponseEntity<String> register(@RequestBody RegisterRequest request) {
 
-	    if (userRepository.existsByUserName(request.userName())) {
-	        return ResponseEntity.badRequest().body("Username already exists");
+	@PostMapping("/register")
+	public ResponseEntity<Map<String, String>> register(@RequestBody RegisterRequest request) {
+
+		if (userRepository.existsByUserName(request.userName())) {
+			return ResponseEntity.badRequest().body(Map.of("message", "User registered successfully"));
+		}
+
+		Role userRole = roleRepository.findByName("ROLE_USER")
+				.orElseThrow(() -> new RuntimeException("Default role not found"));
+
+		User user = new User();
+		user.setUserName(request.userName());
+		user.setPassword(securityConfig.passwordEncoder().encode(request.password()));
+		user.setEnabled(true);
+		user.setRoles(Set.of(userRole));
+
+		userRepository.save(user);
+		
+		try {
+	        accountClient.createAccount(user.getId());
+	    } catch (Exception ex) {
+	        userRepository.delete(user); // compensation
+	        throw new RuntimeException("Account creation failed", ex);
 	    }
 
-	    Role userRole = roleRepository.findByName("ROLE_USER")
-	            .orElseThrow(() -> new RuntimeException("Default role not found"));
-
-	    User user = new User();
-	    user.setUserName(request.userName());
-	    user.setPassword(securityConfig.passwordEncoder().encode(request.password()));
-	    user.setEnabled(true);
-	    user.setRoles(Set.of(userRole));
-
-	    userRepository.save(user);
-
-	    return ResponseEntity.ok("User registered successfully");
+		return ResponseEntity.ok(Map.of("message", "User registered successfully"));
 	}
 
+	@PostMapping(value = "/refresh")
+	public ResponseEntity<LoginResponse> refresh(HttpServletRequest request, HttpServletResponse response) {
+		String oldRefreshToken = extractOldRefreshToken(request);
+		RefreshToken newRefreshToken = refreshTokenService.rotateRefreshToken(oldRefreshToken);
+		String newAccessToken = jwtService.generateAccessToken(newRefreshToken.getUser());
+		return ResponseEntity.ok(new LoginResponse(newAccessToken));
+	}
+
+	private String extractOldRefreshToken(HttpServletRequest request) {
+		if (request.getCookies() == null)
+			return null;
+
+		for (Cookie cookie : request.getCookies()) {
+			if ("refreshToken".equals(cookie.getName())) {
+				return cookie.getValue();
+			}
+		}
+		return null;
+	}
 
 }
